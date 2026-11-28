@@ -1,5 +1,6 @@
 // Folio PDF — renderer. pdf.js renders pages, pdf-lib writes the output file.
 import * as pdfjs from './vendor/pdf.min.mjs';
+import { removeTextInRects, textBlocks } from './textedit.js';
 
 const V = new URL('./vendor/', import.meta.url).href;
 pdfjs.GlobalWorkerOptions.workerSrc = V + 'pdf.worker.min.mjs';
@@ -33,6 +34,7 @@ const ICON = {
   save: 'M12 4v10m-4.5-4.5L12 14l4.5-4.5M5 19h14',
   select: 'M6 3.5l12.5 7-5.6 1.6-2.4 5.4z',
   text: 'M5 7V5h14v2M12 5v14m-3 0h6',
+  tedit: 'M4 6V4h10v2M9 4v12m-2 0h4M13.5 19.5l1-3.5 5-5 2.5 2.5-5 5z',
   ink: 'M4 20l1-4L16 5l3 3L8 19zM14 7l3 3',
   hl: 'M8.5 13.5l7-7 3 3-7 7m-3-3l-1.5 4.5 4.5-1.5m-3-3l3 3M4 21h9',
   box: 'M4.5 5.5h15v13h-15z',
@@ -60,8 +62,10 @@ const ICON = {
 const icon = n => `<svg class="i" viewBox="0 0 24 24"><path d="${ICON[n]}"/></svg>`;
 $$('[data-i]').forEach(el => { const label = el.textContent.trim(); el.innerHTML = icon(el.dataset.i) + (label ? `<span class="lbl">${esc(label)}</span>` : ''); });
 
+const STD = { Helvetica: ['Helvetica', 'HelveticaBold', 'HelveticaOblique', 'HelveticaBoldOblique'], Times: ['TimesRoman', 'TimesRomanBold', 'TimesRomanItalic', 'TimesRomanBoldItalic'], Courier: ['Courier', 'CourierBold', 'CourierOblique', 'CourierBoldOblique'] };
+const stdFont = a => STD[a.font][(a.bold ? 1 : 0) + (a.italic ? 2 : 0)];
 const FONTS = { Helvetica: ['Helvetica', "Helvetica, Arial, sans-serif"], Times: ['TimesRoman', "'Times New Roman', Times, serif"], Courier: ['Courier', "'Courier New', Courier, monospace"] };
-const TOOL_KEYS = { v: 'select', t: 'text', d: 'ink', h: 'hl', r: 'box', w: 'wo', i: 'img', s: 'sign' };
+const TOOL_KEYS = { v: 'select', e: 'edit', t: 'text', d: 'ink', h: 'hl', r: 'box', w: 'wo', i: 'img', s: 'sign' };
 const SIZES = [6, 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 40, 48, 64, 72];
 $('#size').innerHTML = SIZES.map(s => `<option value="${s}">${s} pt</option>`).join('');
 $('#size').value = '14';
@@ -70,7 +74,7 @@ $('#size').value = '14';
 const S = {
   sources: [], pages: [], images: {},
   zoom: 1, autoFit: true,
-  tool: 'select', colors: { text: '#1a1a1a', ink: '#1d3fc4', hl: '#ffd400', box: '#d32f2f' }, size: 14, font: 'Helvetica',
+  tool: 'select', colors: { text: '#1a1a1a', ink: '#1d3fc4', hl: '#ffd400', box: '#d32f2f' }, size: 14, font: 'Helvetica', bold: false, italic: false,
   sel: null, editing: null, editBefore: null, editNew: false, pending: null,
   selPages: new Set(), anchor: null, current: 0,
   name: 'Untitled.pdf', savePath: null, dirty: false, organise: false,
@@ -82,6 +86,8 @@ const byId = id => S.pages.find(p => p.id === id);
 const tot = p => (((p.base + p.rot) % 360) + 360) % 360;
 const dims = p => (tot(p) % 180 ? [p.h, p.w] : [p.w, p.h]);
 const pageEl = id => $(`.page[data-id="${id}"]`);
+const cutSig = p => (p.cuts && p.cuts.length ? p.cuts.map(c => c.r.map(v => v.toFixed(2)).join(',')).join(';') : '');
+const thumbSig = p => cutSig(p) + '|' + p.annots.filter(a => a.type === 'text').map(a => [a.text, a.x, a.y, a.size, a.font, a.color, a.bold, a.italic].join('~')).join('|');
 const findAnnot = id => { for (const p of S.pages) { const a = p.annots.find(x => x.id === id); if (a) return [p, a]; } return [null, null]; };
 
 // ---------- UI feedback ----------
@@ -118,6 +124,39 @@ function restore(str) { S.pages = JSON.parse(str); S.sel = S.editing = null; con
 function undo() { if (!undoStack.length) return; redoStack.push(snapStr()); restore(undoStack.pop()); }
 function redo() { if (!redoStack.length) return; undoStack.push(snapStr()); restore(redoStack.pop()); }
 function updateUndo() { $('#bUndo').disabled = !undoStack.length; $('#bRedo').disabled = !redoStack.length; }
+
+// ---------- source documents ----------
+// pdf-lib copies of each source (read-only), and pdf.js renders of pages whose original text was edited.
+const libDocs = {};
+const libDoc = si => (libDocs[si] ||= PDFDocument.load(S.sources[si].bytes, { ignoreEncryption: true, updateMetadata: false }));
+const cutDocs = new Map();
+async function cutPageDoc(p, sig) {
+  const key = `${p.src}:${p.idx}:${sig}`;
+  if (cutDocs.has(key)) { const v = cutDocs.get(key); cutDocs.delete(key); cutDocs.set(key, v); return v; }
+  const cuts = clone(p.cuts);
+  const make = (async () => {
+    const tmp = await PDFDocument.create();
+    const [tp] = await tmp.copyPages(await libDoc(p.src), [p.idx]); tmp.addPage(tp);
+    await removeTextInRects(tmp, tp, cuts);
+    const task = pdfjs.getDocument({ data: await tmp.save(), ...PDF_OPTS });
+    return { task, doc: await task.promise };
+  })();
+  cutDocs.set(key, make);
+  while (cutDocs.size > 30) { const [k, v] = cutDocs.entries().next().value; cutDocs.delete(k); v.then(x => x.task.destroy()).catch(() => {}); }
+  return make;
+}
+// the pdf.js page to draw for p: the original, or a copy with the edited text removed
+async function renderSource(p) {
+  const sig = cutSig(p);
+  if (!sig) return S.sources[p.src].doc.getPage(p.idx + 1);
+  return (await cutPageDoc(p, sig)).doc.getPage(1);
+}
+function resetSources() {
+  S.sources.forEach(s => s.task.destroy()); S.sources = [];
+  for (const k of Object.keys(libDocs)) delete libDocs[k];
+  for (const v of cutDocs.values()) v.then(x => x.task.destroy()).catch(() => {});
+  cutDocs.clear(); blockCache.clear();
+}
 
 // ---------- loading ----------
 async function loadPdf(bytes, name) {
@@ -176,7 +215,7 @@ async function openFiles(files, mode = 'replace') {
     }
     if (!loaded.length) return;
     if (mode === 'replace') {
-      S.sources.forEach(s => s.task.destroy()); S.sources = []; canvasCache.clear(); thumbCache.clear();
+      resetSources(); canvasCache.clear(); thumbCache.clear();
       undoStack.length = redoStack.length = 0; S.selPages.clear(); S.current = 0; S.sel = S.editing = null; S.autoFit = true; S.organise = false;
       const pdfFiles = files.filter(f => !isImg(f));
       S.name = files.length === 1 && pdfFiles.length === 1 ? files[0].name : (files.length > 1 ? 'Combined.pdf' : stem(files[0].name).replace(/\.\w+$/, '') + '.pdf');
@@ -196,7 +235,7 @@ async function openFiles(files, mode = 'replace') {
 }
 
 function newBlank() {
-  S.sources.forEach(s => s.task.destroy()); S.sources = []; canvasCache.clear(); thumbCache.clear();
+  resetSources(); canvasCache.clear(); thumbCache.clear();
   undoStack.length = redoStack.length = 0; S.selPages.clear(); S.current = 0; S.autoFit = true; S.organise = false;
   S.pages = [{ id: uid(), src: -1, idx: 0, base: 0, rot: 0, w: A4[0], h: A4[1], annots: [] }];
   S.name = 'Untitled.pdf'; S.savePath = null; renderAll(); setDirty(true); setTool('text');
@@ -239,7 +278,7 @@ function renderPages() {
   box.innerHTML = S.pages.map((p, i) => { const [w, h] = dims(p); return `<div class="page${i === S.current ? ' cur' : ''}" data-id="${p.id}" style="width:${w * S.zoom}px;height:${h * S.zoom}px"><div class="layer"></div></div>`; }).join('');
   for (const el of $$('.page', box)) {
     const p = byId(el.dataset.id); const c = canvasCache.get(p.id);
-    if (c && c.rot === tot(p)) el.prepend(c.canvas);
+    if (c && c.rot === tot(p) && c.sig === cutSig(p)) el.prepend(c.canvas);
     renderLayer(p, el); pageIO.observe(el);
   }
 }
@@ -254,7 +293,7 @@ async function renderCanvas(p, scale) {
   const maxPx = 5e7; if (w * h * scale * scale > maxPx) scale = Math.sqrt(maxPx / (w * h));
   const canvas = document.createElement('canvas');
   if (p.src < 0) { canvas.width = Math.ceil(w * scale); canvas.height = Math.ceil(h * scale); const x = canvas.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, canvas.width, canvas.height); return canvas; }
-  const pg = await S.sources[p.src].doc.getPage(p.idx + 1);
+  const pg = await renderSource(p);
   const vp = pg.getViewport({ scale, rotation: tot(p) });
   canvas.width = Math.ceil(vp.width); canvas.height = Math.ceil(vp.height);
   const ctx = canvas.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -265,7 +304,8 @@ async function renderCanvas(p, scale) {
 async function paintPage(el) {
   const p = byId(el.dataset.id); if (!p) return;
   const scale = S.zoom * (window.devicePixelRatio || 1);
-  const key = `${tot(p)}:${scale.toFixed(3)}`;
+  const sig = cutSig(p);
+  const key = `${tot(p)}:${scale.toFixed(3)}:${sig}`;
   const c = canvasCache.get(p.id);
   if (c && c.key === key) { if (!c.canvas.isConnected) el.prepend(c.canvas); cacheSet(p.id, c); return; }
   if (painting.get(p.id) === key) return;
@@ -275,8 +315,8 @@ async function paintPage(el) {
     if (painting.get(p.id) !== key) return;
     canvas.className = 'pc';
     const old = canvasCache.get(p.id); if (old) old.canvas.remove();
-    cacheSet(p.id, { key, rot: tot(p), canvas });
-    const cur = pageEl(p.id); if (cur && byId(p.id) && tot(byId(p.id)) === tot(p)) cur.prepend(canvas);
+    cacheSet(p.id, { key, rot: tot(p), sig, scale, canvas });
+    const cur = pageEl(p.id); if (cur && byId(p.id) && tot(byId(p.id)) === tot(p)) { cur.prepend(canvas); if (cutSig(byId(p.id)) === sig) $$('.cutmask', cur).forEach(m => m.remove()); }
   } catch (err) { console.error(err); }
   finally { if (painting.get(p.id) === key) painting.delete(p.id); }
 }
@@ -317,7 +357,7 @@ function renderLayer(p, el = pageEl(p.id)) {
       if (sel) { const b = inkBox(a); html += `<div class="selbox" style="${pos(b, z)}"></div>`; fl = floatBar(a, b, z); }
     } else if (a.type === 'text') {
       const ed = S.editing === a.id;
-      html += `<div class="an text${sel ? ' sel' : ''}${ed ? ' editing' : ''}" data-id="${a.id}"${ed ? ' contenteditable="plaintext-only" spellcheck="true"' : ''} style="left:${a.x * z}px;top:${a.y * z}px;font-size:${a.size * z}px;color:${esc(a.color)};font-family:${FONTS[a.font][1]}">${esc(a.text)}</div>`;
+      html += `<div class="an text${sel ? ' sel' : ''}${ed ? ' editing' : ''}" data-id="${a.id}"${ed ? ' contenteditable="plaintext-only" spellcheck="true"' : ''} style="left:${a.x * z}px;top:${a.y * z}px;font-size:${a.size * z}px;color:${esc(a.color)};font-family:${FONTS[a.font][1]};line-height:${a.lh || 1.2}${a.bold ? ';font-weight:700' : ''}${a.italic ? ';font-style:italic' : ''}">${esc(a.text)}</div>`;
       if (sel && !ed) fl = floatBar(a, { x: a.x, y: a.y }, z);
     } else {
       const inner = a.type === 'img' ? `<img src="${esc(S.images[a.img]?.url || '')}" alt="">` : '';
@@ -326,7 +366,12 @@ function renderLayer(p, el = pageEl(p.id)) {
       if (sel) fl = floatBar(a, a, z);
     }
   }
-  L.innerHTML = `<svg class="inks" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">${svg}</svg>${html}${fl}`;
+  // while the page is being redrawn without the edited text, hide the old words
+  let masks = '';
+  const shown = canvasCache.get(p.id);
+  if (p.cuts && p.cuts.length && (!shown || shown.sig !== cutSig(p))) for (const c of p.cuts) if (c.d && c.rot === tot(p)) masks += `<div class="cutmask" style="${pos(c.d, z)};background:${esc(c.bg || '#fff')}"></div>`;
+  L.innerHTML = `${masks}<div class="tblocks"></div><svg class="inks" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">${svg}</svg>${html}${fl}`;
+  if (S.tool === 'edit') fillBlocks(p, el);
   if (S.editing) {
     const t = $(`.an.text.editing[data-id="${S.editing}"]`, L);
     if (t && document.activeElement !== t) { t.focus(); const r = document.createRange(); r.selectNodeContents(t); r.collapse(false); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
@@ -339,12 +384,19 @@ const thumbIO = new IntersectionObserver(es => { for (const e of es) if (e.isInt
 function queueThumb(id) {
   thumbQ = thumbQ.then(async () => {
     const p = byId(id); if (!p) return;
-    const c = thumbCache.get(id); if (c && c.rot === tot(p)) return;
+    const sig = thumbSig(p);
+    const c = thumbCache.get(id); if (c && c.rot === tot(p) && c.sig === sig) return;
     const [w, h] = dims(p); const scale = 300 / Math.max(w, h);
     try {
       const canvas = await renderCanvas(p, scale);
-      if (p.src < 0) { const x = canvas.getContext('2d'); for (const a of p.annots) if (a.type === 'img' && S.images[a.img]) { const im = await loadImg(S.images[a.img].url); x.drawImage(im, a.x * scale, a.y * scale, a.w * scale, a.h * scale); } }
-      thumbCache.set(id, { rot: tot(p), canvas });
+      const x = canvas.getContext('2d');
+      if (p.src < 0) for (const a of p.annots) if (a.type === 'img' && S.images[a.img]) { const im = await loadImg(S.images[a.img].url); x.drawImage(im, a.x * scale, a.y * scale, a.w * scale, a.h * scale); }
+      for (const a of p.annots) if (a.type === 'text') { // so edited text still shows in the thumbnail
+        const lh = a.lh || 1.2; x.fillStyle = a.color; x.textBaseline = 'alphabetic';
+        x.font = `${a.italic ? 'italic ' : ''}${a.bold ? '700 ' : ''}${a.size * scale}px ${FONTS[a.font][1]}`;
+        a.text.split('\n').forEach((ln, i) => x.fillText(ln, a.x * scale, (a.y + a.size * (baseline(a.font) + (lh - 1.2) / 2 + lh * i)) * scale));
+      }
+      thumbCache.set(id, { rot: tot(p), sig, canvas });
       const el = $(`.th[data-id="${id}"] .tc`); if (el) { el.innerHTML = ''; el.append(canvas); }
     } catch (e) { console.error(e); }
   });
@@ -353,7 +405,7 @@ function renderThumbs() {
   thumbIO.disconnect();
   const T = $('#thumbs');
   T.innerHTML = S.pages.map((p, i) => { const [w, h] = dims(p); return `<div class="th${S.selPages.has(p.id) ? ' on' : ''}${i === S.current ? ' cur' : ''}" draggable="true" data-id="${p.id}"><div class="tc" style="aspect-ratio:${w}/${h}"></div><span>${i + 1}${p.annots.length ? '<b title="Has edits"></b>' : ''}</span></div>`; }).join('');
-  for (const el of $$('.th', T)) { const p = byId(el.dataset.id); const c = thumbCache.get(p.id); if (c && c.rot === tot(p)) $('.tc', el).append(c.canvas); thumbIO.observe(el); }
+  for (const el of $$('.th', T)) { const p = byId(el.dataset.id); const c = thumbCache.get(p.id); if (c && c.rot === tot(p) && c.sig === thumbSig(p)) $('.tc', el).append(c.canvas); thumbIO.observe(el); }
 }
 function refreshThumbSel() { for (const el of $$('.th')) { const i = S.pages.findIndex(p => p.id === el.dataset.id); el.classList.toggle('on', S.selPages.has(el.dataset.id)); el.classList.toggle('cur', i === S.current); } }
 
@@ -396,10 +448,11 @@ function setTool(t) {
   if (t === 'sign') { openSign(); return; }
   if (t === 'img') { pickImageToPlace(); return; }
   if (S.editing) finishEdit();
-  S.tool = t; S.pending = null; hint('');
+  S.tool = t; S.pending = null; hint(t === 'edit' ? 'Click any text in the PDF to edit it' : '');
   if (t !== 'select') select(null);
   document.body.className = document.body.className.replace(/\btool-\w+/g, '').trim() + ' tool-' + t;
   updateToolUI();
+  if (t === 'edit') for (const el of $$('.page')) { const p = byId(el.dataset.id); if (p) fillBlocks(p, el); }
 }
 function colorKey() {
   if (S.sel) { const [, a] = findAnnot(S.sel); if (a && S.colors[a.type] !== undefined) return a.type; if (a) return null; }
@@ -412,10 +465,17 @@ function updateToolUI() {
   $('#style').classList.toggle('dim', !k);
   if (k) $('#color').value = a && a.color ? a.color : S.colors[k];
   const showFont = (a && a.type === 'text') || (!a && S.tool === 'text');
-  $('#font').style.display = showFont ? '' : 'none';
-  if (a && a.type === 'text') { $('#size').value = String(a.size); $('#font').value = a.font; }
+  $('#font').style.display = $('#bBold').style.display = $('#bItalic').style.display = showFont ? '' : 'none';
+  const fa = a && a.type === 'text' ? a : S;
+  $('#bBold').classList.toggle('on', !!fa.bold); $('#bItalic').classList.toggle('on', !!fa.italic);
+  if (a && a.type === 'text') { setSizeValue(a.size); $('#font').value = a.font; }
   else if (a && a.type === 'ink') $('#size').value = String(nearest(a.width * 6));
   else $('#size').value = String(S.size);
+}
+function setSizeValue(v) {
+  const sel = $('#size'); $$('option.custom', sel).forEach(o => o.remove());
+  if (!SIZES.includes(v)) { const o = document.createElement('option'); o.className = 'custom'; o.value = String(v); o.textContent = `${v} pt`; const after = [...sel.options].find(x => +x.value > v); sel.insertBefore(o, after || null); }
+  sel.value = String(v);
 }
 const nearest = v => SIZES.reduce((b, s) => (Math.abs(s - v) < Math.abs(b - v) ? s : b), SIZES[0]);
 $('#tools').addEventListener('click', e => { const b = e.target.closest('[data-tool]'); if (b) setTool(b.dataset.tool); });
@@ -443,6 +503,13 @@ $('#size').addEventListener('change', e => {
   changeSelected(a => { if (a.type === 'text') a.size = v; else if (a.type === 'ink') a.width = Math.max(0.5, v / 6); else if (a.type === 'box') a.bw = Math.max(0.5, v / 7); });
 });
 $('#font').addEventListener('change', e => { S.font = e.target.value; changeSelected(a => { if (a.type === 'text') a.font = S.font; }); });
+for (const k of ['bold', 'italic']) {
+  $(k === 'bold' ? '#bBold' : '#bItalic').addEventListener('click', () => {
+    const [, a] = S.sel ? findAnnot(S.sel) : [];
+    if (a && a.type === 'text') changeSelected(x => { x[k] = !x[k]; }); else S[k] = !S[k];
+    updateToolUI();
+  });
+}
 
 function deleteSelected() {
   const [p, a] = S.sel ? findAnnot(S.sel) : []; if (!a) return;
@@ -457,6 +524,16 @@ function finishEdit() {
   const id = S.editing; if (!id) return;
   syncEditing(); S.editing = null;
   const [p, a] = findAnnot(id); if (!a) return;
+  if (a.orig !== undefined && S.editNew) {
+    const unchanged = a.text === a.orig; const cutIds = new Set(a.cutIds || []);
+    delete a.orig; delete a.cutIds;
+    if (unchanged) { // nothing changed: put the original text back untouched
+      p.annots = p.annots.filter(x => x !== a); p.cuts = (p.cuts || []).filter(c => !cutIds.has(c.id)); if (S.sel === id) S.sel = null;
+      renderLayer(p); repaint(p); updateToolUI(); return;
+    }
+    if (!a.text.trim()) { p.annots = p.annots.filter(x => x !== a); if (S.sel === id) S.sel = null; }
+    commit(S.editBefore); renderLayer(p); updateToolUI(); return;
+  }
   if (!a.text.trim()) { p.annots = p.annots.filter(x => x !== a); if (S.sel === id) S.sel = null; if (!S.editNew) commit(S.editBefore); }
   else if (S.editNew || S.editBefore !== snapStr()) commit(S.editBefore);
   renderLayer(p); updateToolUI();
@@ -538,11 +615,18 @@ $('#pages').addEventListener('pointerdown', e => {
     return;
   }
 
+  if (t === 'edit') {
+    const hit = e.target.closest('.an.text'); if (hit) { e.preventDefault(); startEdit(hit.dataset.id); return; }
+    const tb = e.target.closest('.tblock'); if (!tb) return;
+    e.preventDefault(); editBlock(p, +tb.dataset.tb, e.clientX, e.clientY);
+    return;
+  }
+
   if (t === 'text') {
     e.preventDefault();
     const hit = e.target.closest('.an.text'); if (hit) { startEdit(hit.dataset.id); return; }
     S.editBefore = snapStr(); S.editNew = true;
-    const a = { id: uid(), type: 'text', x, y: y - S.size * 0.6, text: '', size: S.size, color: S.colors.text, font: S.font };
+    const a = { id: uid(), type: 'text', x, y: y - S.size * 0.6, text: '', size: S.size, color: S.colors.text, font: S.font, bold: S.bold, italic: S.italic };
     p.annots.push(a); S.editing = a.id; S.sel = a.id; renderLayer(p, pel); updateToolUI();
     return;
   }
@@ -576,11 +660,86 @@ $('#pages').addEventListener('pointerdown', e => {
   }
 });
 
+// ---------- editing text that is already in the PDF ----------
+const blockCache = new Map();
+function getBlocks(p) {
+  if (p.src < 0) return Promise.resolve({ blocks: [] });
+  const key = `${p.id}:${tot(p)}:${cutSig(p)}`;
+  if (!blockCache.has(key)) {
+    blockCache.set(key, (async () => {
+      const pg = await renderSource(p); const vp = pg.getViewport({ scale: 1, rotation: tot(p) });
+      return { vp, blocks: await textBlocks(pg, vp, pdfjs.Util) };
+    })().catch(err => { console.error(err); return { blocks: [] }; }));
+    if (blockCache.size > 60) blockCache.delete(blockCache.keys().next().value);
+  }
+  return blockCache.get(key);
+}
+function fillBlocks(p, el) {
+  const key = `${tot(p)}:${cutSig(p)}`;
+  getBlocks(p).then(({ blocks }) => {
+    const box = el && el.isConnected && $('.tblocks', el); if (!box || byId(p.id) !== p || `${tot(p)}:${cutSig(p)}` !== key) return;
+    const z = S.zoom;
+    box.innerHTML = blocks.map((b, i) => `<div class="tblock" data-tb="${i}" title="Click to edit" style="${pos({ x: b.x - 2, y: b.y - 1, w: b.w + 4, h: b.h + 2 }, z)}"></div>`).join('');
+  });
+}
+// anti-aliasing makes pure black read as #080808 and white as #fafafa; snap those
+const toHex = c => { const near = c.every(v => v < 28) ? 0 : c.every(v => v > 250) ? 255 : null; return '#' + c.map(v => Math.round(near ?? v).toString(16).padStart(2, '0')).join(''); };
+// text and background colour of a block, read from the rendered page
+function sampleColors(p, b) {
+  const c = canvasCache.get(p.id); const out = { color: '#1a1a1a', bg: '#ffffff' };
+  if (!c || !c.scale) return out;
+  const k = c.scale; const x0 = Math.max(0, Math.floor(b.x * k)), y0 = Math.max(0, Math.floor(b.y * k));
+  const w = Math.min(c.canvas.width - x0, Math.ceil(b.w * k)), h = Math.min(c.canvas.height - y0, Math.ceil(b.h * k));
+  if (w < 1 || h < 1) return out;
+  const d = c.canvas.getContext('2d', { willReadFrequently: true }).getImageData(x0, y0, w, h).data;
+  const hist = new Map();
+  for (let i = 0; i < d.length; i += 4) { const q = ((d[i] >> 4) << 8) | ((d[i + 1] >> 4) << 4) | (d[i + 2] >> 4); hist.set(q, (hist.get(q) || 0) + 1); }
+  let bq = 0, bn = -1; for (const [q, n] of hist) if (n > bn) { bn = n; bq = q; }
+  let br = 0, bgc = 0, bb = 0, bc = 0;
+  for (let i = 0; i < d.length; i += 4) if ((((d[i] >> 4) << 8) | ((d[i + 1] >> 4) << 4) | (d[i + 2] >> 4)) === bq) { br += d[i]; bgc += d[i + 1]; bb += d[i + 2]; bc++; }
+  const bg = [br / bc, bgc / bc, bb / bc];
+  let max = 0; const dist = i => Math.abs(d[i] - bg[0]) + Math.abs(d[i + 1] - bg[1]) + Math.abs(d[i + 2] - bg[2]);
+  for (let i = 0; i < d.length; i += 4) max = Math.max(max, dist(i));
+  if (max > 60) {
+    let r = 0, g = 0, bl = 0, n = 0;
+    for (let i = 0; i < d.length; i += 4) if (dist(i) >= max * 0.85) { r += d[i]; g += d[i + 1]; bl += d[i + 2]; n++; }
+    out.color = toHex([r / n, g / n, bl / n]);
+  }
+  out.bg = toHex(bg);
+  return out;
+}
+function repaint(p) { const el = pageEl(p.id); if (el) paintPage(el); queueThumb(p.id); }
+
+async function editBlock(p, i, cx, cy) {
+  const { vp, blocks } = await getBlocks(p); const b = blocks[i]; if (!b || S.editing) return;
+  const before = snapStr();
+  const { color, bg } = sampleColors(p, b);
+  const cutIds = [];
+  p.cuts ||= [];
+  for (const box of b.boxes) {
+    const [ax, ay] = vp.convertToPdfPoint(box[0], box[1]), [bx, by] = vp.convertToPdfPoint(box[2], box[3]);
+    const id = uid(); cutIds.push(id);
+    p.cuts.push({ id, r: [Math.min(ax, bx), Math.min(ay, by), Math.max(ax, bx), Math.max(ay, by)], bg, rot: tot(p), d: { x: box[0], y: box[1], w: box[2] - box[0], h: box[3] - box[1] } });
+  }
+  const size = Math.round(b.size * 10) / 10;
+  const a = { id: uid(), type: 'text', text: b.text, orig: b.text, cutIds, x: b.x, y: 0, size, color, font: b.font, bold: b.bold, italic: b.italic, lh: Math.round(b.lh * 1000) / 1000 };
+  a.y = b.first - size * (baseline(a.font) + (a.lh - 1.2) / 2);
+  p.annots.push(a);
+  S.editBefore = before; S.editNew = true; S.editing = a.id; S.sel = a.id;
+  renderLayer(p); updateToolUI(); repaint(p);
+  // put the caret where the user clicked
+  requestAnimationFrame(() => {
+    const t = $(`.an.text.editing[data-id="${a.id}"]`); if (!t) return;
+    const r = document.caretRangeFromPoint ? document.caretRangeFromPoint(cx, cy) : null;
+    if (r && t.contains(r.startContainer)) { const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
+  });
+}
+
 function place(p, x, y) {
   const pd = S.pending; S.pending = null; hint('');
   const before = snapStr(); let a;
   if (pd.kind === 'img') a = { id: uid(), type: 'img', img: pd.img, w: pd.w, h: pd.h, x: x - pd.w / 2, y: y - pd.h / 2 };
-  else a = { id: uid(), type: 'text', text: pd.text, x, y: y - S.size * 0.6, size: S.size, color: S.colors.text, font: S.font };
+  else a = { id: uid(), type: 'text', text: pd.text, x, y: y - S.size * 0.6, size: S.size, color: S.colors.text, font: S.font, bold: S.bold, italic: S.italic };
   p.annots.push(a); commit(before);
   S.tool = 'select'; document.body.className = document.body.className.replace(/\btool-\w+/g, '').trim() + ' tool-select';
   S.sel = a.id; renderLayer(p); updateToolUI();
@@ -681,6 +840,7 @@ window.addEventListener('drop', async e => {
 const baselineCache = {};
 function baseline(font) {
   if (baselineCache[font]) return baselineCache[font];
+  if (!document.body) return 0.93;
   const d = document.createElement('div');
   d.style.cssText = `position:absolute;visibility:hidden;left:-9999px;top:0;font-size:100px;line-height:1.2;white-space:pre;font-family:${FONTS[font][1]}`;
   d.innerHTML = 'Hg<span style="display:inline-block;width:1px;height:0;vertical-align:baseline"></span>';
@@ -695,9 +855,10 @@ function safeText(font, s) {
 async function drawAnnots(out, page, p, ox, oy, H, cache) {
   for (const a of p.annots) {
     if (a.type === 'text') {
-      const font = cache.fonts[a.font] ||= await out.embedFont(StandardFonts[FONTS[a.font][0]]);
-      const bl = baseline(a.font);
-      a.text.split('\n').forEach((ln, i) => { const s = safeText(font, ln); if (s.trim()) page.drawText(s, { x: ox + a.x, y: oy + H - (a.y + a.size * (bl + 1.2 * i)), size: a.size, font, color: hex(a.color) }); });
+      const fname = stdFont(a);
+      const font = cache.fonts[fname] ||= await out.embedFont(StandardFonts[fname]);
+      const lh = a.lh || 1.2; const bl = baseline(a.font) + (lh - 1.2) / 2;
+      a.text.split('\n').forEach((ln, i) => { const s = safeText(font, ln); if (s.trim()) page.drawText(s, { x: ox + a.x, y: oy + H - (a.y + a.size * (bl + lh * i)), size: a.size, font, color: hex(a.color) }); });
     } else if (a.type === 'ink') {
       page.drawSvgPath(inkPath(a.pts), { x: ox, y: oy + H, borderColor: hex(a.color), borderWidth: a.width, borderLineCap: LineCapStyle.Round });
     } else if (a.type === 'hl') {
@@ -717,8 +878,8 @@ async function drawAnnots(out, page, p, ox, oy, H, cache) {
 
 async function buildPdf(list) {
   const out = await PDFDocument.create();
-  const libs = {}; const cache = { fonts: {}, imgs: {} };
-  const lib = async si => (libs[si] ||= await PDFDocument.load(S.sources[si].bytes, { ignoreEncryption: true, updateMetadata: false }));
+  const cache = { fonts: {}, imgs: {} };
+  const lib = libDoc;
   const plan = list.map(p => ({ p, mode: p.src < 0 ? 'blank' : p.annots.length && tot(p) !== 0 ? 'embed' : 'copy' }));
   const copied = new Map(); const bySrc = {};
   plan.forEach((pl, i) => { if (pl.mode === 'copy') (bySrc[pl.p.src] ||= []).push(i); });
@@ -736,9 +897,12 @@ async function buildPdf(list) {
       await drawAnnots(out, page, p, 0, 0, h, cache);
     } else if (mode === 'copy') {
       const page = out.addPage(copied.get(i)); page.setRotation(degrees(tot(p)));
+      if (p.cuts && p.cuts.length) await removeTextInRects(out, page, p.cuts);
       if (p.annots.length) { const cb = page.getCropBox(); await drawAnnots(out, page, p, cb.x, cb.y, cb.height, cache); }
     } else {
-      const sp = (await lib(p.src)).getPage(p.idx); const cb = sp.getCropBox();
+      let sp = (await lib(p.src)).getPage(p.idx);
+      if (p.cuts && p.cuts.length) { const tmp = await PDFDocument.create(); [sp] = await tmp.copyPages(await lib(p.src), [p.idx]); tmp.addPage(sp); await removeTextInRects(tmp, sp, p.cuts); }
+      const cb = sp.getCropBox();
       const emb = await out.embedPage(sp, { left: cb.x, bottom: cb.y, right: cb.x + cb.width, top: cb.y + cb.height });
       const W = cb.width, H = cb.height, r = tot(p);
       const [dw, dh] = r % 180 ? [H, W] : [W, H];
@@ -1012,4 +1176,5 @@ document.addEventListener('keydown', e => {
 
 renderAll();
 setTool('select');
-window.__folio = { S, buildPdf, openFiles }; // handy for debugging in DevTools
+const pageText = async i => (await (await renderSource(S.pages[i])).getTextContent()).items.map(t => t.str).join(' ');
+window.__folio = { S, buildPdf, openFiles, getBlocks, pageText }; // handy for debugging and tests

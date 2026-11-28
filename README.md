@@ -6,7 +6,8 @@ A desktop PDF editor for **macOS and Windows**. It edits, signs, organises and c
 
 | Area | What it does |
 |---|---|
-| **Edit** | Add text (sans, serif or mono, any size or colour). Draw freehand, highlight, draw rectangles, white-out or redact, and insert images. Move, resize, nudge with the arrow keys, duplicate or delete anything you add. |
+| **Edit text** | Click any text that's already in the PDF and retype it, like Acrobat's *Edit text*. Whole paragraphs are editable, the font size, line spacing, colour and bold/italic are matched, and the original words are **removed from the file**, not covered up. |
+| **Add** | Add new text (sans, serif or mono, bold or italic, any size or colour). Draw freehand, highlight, draw rectangles, white-out or redact, and insert images. Move, resize, nudge with the arrow keys, duplicate or delete anything you add. |
 | **Sign** | Draw, type or upload a signature. White backgrounds are removed automatically. Signatures are saved for next time. One click puts a signature or initials on **all pages**. You can also insert today's date. |
 | **Organise** | Thumbnail sidebar plus a full-screen **Organise** grid. Drag pages to reorder them (multi-select with Ctrl/Cmd or Shift). Rotate, duplicate, delete, insert blank pages, insert other PDFs or images, and **extract** selected pages to a new PDF. |
 | **Combine** | Open several PDFs at once, or drop files onto the window, to merge them. **Images to PDF** turns photos or scans into a PDF. |
@@ -14,7 +15,7 @@ A desktop PDF editor for **macOS and Windows**. It edits, signs, organises and c
 | **General** | Undo and redo (150 steps), zoom (Ctrl/Cmd + scroll or pinch), fit to width, and a warning about unsaved changes. Works with "Open with…", double-clicking a PDF and drag-and-drop. Dark mode follows the system. |
 
 ### Keyboard shortcuts
-`V` select · `T` text · `D` draw · `H` highlight · `R` rectangle · `W` white-out · `I` image · `S` sign · `Del` delete · arrows nudge (Shift = 10 pt) · `Esc` cancel
+`V` select · `E` edit text · `T` add text · `D` draw · `H` highlight · `R` rectangle · `W` white-out · `I` image · `S` sign · `Del` delete · arrows nudge (Shift = 10 pt) · `Esc` cancel
 Ctrl/Cmd + `O` open · `S` save · `Shift+S` save as · `Z` undo · `Shift+Z`/`Y` redo · `G` organise · `E` extract · `=`/`-` zoom · `0` fit
 
 ## Get the installers (easiest: GitHub builds them for you)
@@ -57,19 +58,27 @@ To make Folio PDF the default PDF app, use **Get Info → Open with → Change A
 
 ## Testing
 
-`tests/reorder.test.js` opens the editor in Chromium (the engine the app runs on) and drags pages with Playwright's `locator.dragTo()`. It reorders pages in the sidebar and the Organise grid, drags two selected pages at once, checks undo and redo, then saves and checks the page order in the exported PDF.
+The tests run the editor in Chromium (the engine the app runs on) with Playwright:
+
+- `tests/edit-text.test.js` edits existing text in a PDF with embedded fonts (as Word or Google Docs make) and in one using standard fonts. It saves, reopens the file and checks that the old words are gone, the new words are in the same place and the surrounding text hasn't moved. It also covers unchanged edits, deleting text, undo and rotated pages.
+- `tests/reorder.test.js` drags pages with `locator.dragTo()` in the sidebar and the Organise grid, checks undo and redo, then checks the page order in the saved PDF.
 
 ```bash
 npm install --no-save playwright
 npx playwright install chromium
+node tests/edit-text.test.js
 node tests/reorder.test.js
 ```
 
 ## Good to know
 
 - Text you add is real PDF text, and the original page content keeps its quality. Exported files open in Acrobat, Preview, Chrome and so on.
-- Folio adds new content on top of the page. It doesn't change text that's already in the PDF. To change existing text, white-out the old words and type over them.
-- **White-out covers content visually only.** The original text is still in the file underneath. For a true redaction, run *Compress → High quality* afterwards. That turns each page into an image, so the hidden text is gone for good.
+- **Editing existing text:** choose **Edit text** (or press `E`). Every paragraph Folio can edit gets a faint outline. Click one, type, then click away or press `Esc`. If you click a paragraph and change nothing, the PDF is left exactly as it was. Delete all of a paragraph's text to remove it. Edited text can then be moved, restyled or edited again like any other text, and undo works as usual.
+  - The new text uses the closest standard font (Helvetica, Times or Courier, with bold and italic), not the PDF's own embedded font, so it can look slightly different from the text around it.
+  - Line breaks stay where you put them; text doesn't re-wrap to fit a column.
+  - Text running sideways or at an angle can't be edited. On a page you've rotated, rotate it back to edit, then rotate it again.
+  - On scanned pages with an OCR text layer, the hidden OCR text is replaced and the scanned words are covered with a patch matching the background colour.
+- **White-out covers content visually only.** (Edit text really deletes the words; white-out doesn't.) The original text is still in the file underneath. For a true redaction, run *Compress → High quality* afterwards. That turns each page into an image, so the hidden text is gone for good.
 - Password-protected PDFs need the password removed before you open them.
 - Fillable form fields still show but are not editable. Type over them with the Text tool.
 
@@ -81,8 +90,9 @@ preload.js       Safe bridge between the UI and the OS
 src/index.html   UI
 src/styles.css
 src/app.js       Editor: rendering (pdf.js), editing, signing, organising, export (pdf-lib), compression
+src/textedit.js  Edit text: finds paragraphs, and removes the original words from the page's content stream
 src/vendor/      pdf.js 6.2 (Apache-2.0) and pdf-lib 1.17 (MIT), bundled so the app works offline
 build/icon.png   App icon (electron-builder converts it to .icns and .ico)
 .github/workflows/build.yml   Builds the Mac and Windows installers on GitHub
-tests/           Browser test for page drag-reorder (Playwright)
+tests/           Browser tests for Edit text and page drag-reorder (Playwright)
 ```
