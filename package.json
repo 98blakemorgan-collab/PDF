@@ -1,0 +1,50 @@
+{
+  "name": "folio-pdf",
+  "productName": "Folio PDF",
+  "version": "1.0.0",
+  "description": "Edit, sign, organise and compress PDFs on your own computer.",
+  "main": "main.js",
+  "author": "Zak",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder",
+    "dist:mac": "electron-builder --mac",
+    "dist:win": "electron-builder --win"
+  },
+  "devDependencies": {
+    "electron": "^37.2.0",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "au.com.folio.pdf",
+    "productName": "Folio PDF",
+    "files": ["main.js", "preload.js", "src/**/*", "!src/**/*.map"],
+    "directories": { "output": "dist", "buildResources": "build" },
+    "fileAssociations": [
+      { "ext": "pdf", "name": "PDF Document", "description": "PDF Document", "role": "Editor", "mimeType": "application/pdf" }
+    ],
+    "mac": {
+      "category": "public.app-category.productivity",
+      "icon": "build/icon.png",
+      "target": [{ "target": "dmg", "arch": ["universal"] }]
+    },
+    "dmg": { "title": "Folio PDF" },
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        { "target": "nsis", "arch": ["x64", "arm64"] },
+        { "target": "portable", "arch": ["x64"] }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "shortcutName": "Folio PDF"
+    },
+    "portable": { "artifactName": "Folio-PDF-Portable-${version}.exe" }
+  }
+}

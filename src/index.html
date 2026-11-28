@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' data: blob:">
+<title>Folio PDF</title>
+<link rel="stylesheet" href="styles.css">
+<script src="vendor/pdf-lib.min.js"></script>
+</head>
+<body class="nodoc tool-select">
+<header class="bar" id="bar">
+  <div class="grp">
+    <button class="tb wide" id="bOpen" data-i="open" title="Open PDF">Open</button>
+    <button class="tb wide primary" id="bSave" data-i="save" title="Save">Save</button>
+  </div>
+  <div class="sep"></div>
+  <div class="grp" id="tools">
+    <button class="tb" data-tool="select" data-i="select" title="Select and move (V)"></button>
+    <button class="tb" data-tool="text" data-i="text" title="Add text (T)"></button>
+    <button class="tb" data-tool="ink" data-i="ink" title="Draw (D)"></button>
+    <button class="tb" data-tool="hl" data-i="hl" title="Highlight (H)"></button>
+    <button class="tb" data-tool="box" data-i="box" title="Rectangle (R)"></button>
+    <button class="tb" data-tool="wo" data-i="wo" title="White-out (W)"></button>
+    <button class="tb" data-tool="img" data-i="img" title="Insert image (I)"></button>
+    <button class="tb wide accent" data-tool="sign" data-i="sign" title="Sign (S)">Sign</button>
+  </div>
+  <div class="sep"></div>
+  <div class="grp" id="style">
+    <label class="swatch" title="Colour"><input type="color" id="color" value="#1a1a1a"></label>
+    <select id="size" title="Size"></select>
+    <select id="font" title="Font">
+      <option value="Helvetica">Sans</option><option value="Times">Serif</option><option value="Courier">Mono</option>
+    </select>
+  </div>
+  <div class="spacer"></div>
+  <div class="grp">
+    <button class="tb" id="bUndo" data-i="undo" title="Undo"></button>
+    <button class="tb" id="bRedo" data-i="redo" title="Redo"></button>
+  </div>
+  <div class="sep"></div>
+  <div class="grp">
+    <button class="tb" id="bZoomOut" data-i="zout" title="Zoom out"></button>
+    <button class="tb zl" id="zoomLbl" title="Fit width">100%</button>
+    <button class="tb" id="bZoomIn" data-i="zin" title="Zoom in"></button>
+  </div>
+  <div class="sep"></div>
+  <div class="grp">
+    <button class="tb wide" id="bOrganise" data-i="grid" title="Organise pages">Organise</button>
+    <button class="tb wide" id="bCompress" data-i="compress" title="Compress PDF">Compress</button>
+  </div>
+</header>
+
+<main>
+  <aside id="side">
+    <div class="sidehead" id="pageActs">
+      <button class="sb" data-act="rotl" data-i="rotl" title="Rotate left"><span>Rotate left</span></button>
+      <button class="sb" data-act="rotr" data-i="rotr" title="Rotate right"><span>Rotate right</span></button>
+      <button class="sb" data-act="dup" data-i="dup" title="Duplicate page"><span>Duplicate</span></button>
+      <button class="sb" data-act="blank" data-i="blank" title="Insert blank page"><span>Blank page</span></button>
+      <button class="sb" data-act="addpdf" data-i="merge" title="Insert PDF or images after selection"><span>Insert file</span></button>
+      <button class="sb" data-act="extract" data-i="extract" title="Save selected pages as a new PDF"><span>Extract</span></button>
+      <button class="sb" data-act="selall" data-i="check" title="Select all pages"><span>Select all</span></button>
+      <button class="sb danger" data-act="del" data-i="trash" title="Delete page"><span>Delete</span></button>
+    </div>
+    <div id="thumbs"></div>
+  </aside>
+  <section id="viewer">
+    <div id="pages"></div>
+  </section>
+  <section id="empty">
+    <div class="hero">
+      <svg class="art" viewBox="0 0 320 220" aria-hidden="true">
+        <defs><linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#eef0f6"/></linearGradient></defs>
+        <rect x="70" y="34" width="132" height="170" rx="6" fill="#d9dce6" transform="rotate(-8 136 119)"/>
+        <rect x="98" y="22" width="132" height="170" rx="6" fill="url(#g1)" stroke="#cfd3df"/>
+        <rect x="116" y="46" width="70" height="8" rx="4" fill="#2f54eb"/>
+        <g fill="#c9cdd8"><rect x="116" y="66" width="96" height="5" rx="2.5"/><rect x="116" y="78" width="90" height="5" rx="2.5"/><rect x="116" y="90" width="96" height="5" rx="2.5"/><rect x="116" y="102" width="60" height="5" rx="2.5"/></g>
+        <rect x="112" y="118" width="104" height="22" rx="3" fill="#ffd400" opacity=".45"/>
+        <g fill="#c9cdd8"><rect x="116" y="124" width="96" height="5" rx="2.5"/></g>
+        <path d="M118 170c8-14 14-22 18-18s-6 16 0 14 10-12 14-10-2 10 4 9 8-6 12-6" fill="none" stroke="#1d3fc4" stroke-width="3" stroke-linecap="round"/>
+        <line x1="116" y1="178" x2="210" y2="178" stroke="#9aa0b0" stroke-width="1.5"/>
+        <g transform="translate(236 120) rotate(35)"><rect x="-7" y="-46" width="14" height="74" rx="3" fill="#20232b"/><path d="M-7 28h14l-7 16z" fill="#e0b25a"/><rect x="-7" y="-46" width="14" height="12" rx="3" fill="#2f54eb"/></g>
+      </svg>
+      <h1>Edit, sign and organise PDFs</h1>
+      <p>Open a PDF or drop files anywhere in this window. Everything stays on your computer.</p>
+      <div class="cta">
+        <button class="btn primary" id="eOpen">Open PDF…</button>
+        <button class="btn" id="eCombine">Combine files…</button>
+        <button class="btn" id="eImages">Images to PDF…</button>
+        <button class="btn ghost" id="eBlank">Blank document</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="status"><span id="stName"></span><span id="hint"></span><span id="stInfo"></span></footer>
+
+<div id="modal" class="modal" hidden><div class="card" id="modalCard" role="dialog" aria-modal="true"></div></div>
+<div id="busy" hidden><div class="spin"></div><span id="busyMsg">Working…</span></div>
+<div id="toast" role="status"></div>
+<div id="dropzone" hidden><div>Drop PDFs or images to add them</div></div>
+<input type="file" id="fileIn" multiple hidden>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
