@@ -6,7 +6,7 @@ A desktop PDF editor for **macOS and Windows**. It edits, signs, organises and c
 
 | Area | What it does |
 |---|---|
-| **Edit text** | Click any text that's already in the PDF and retype it, like Acrobat's *Edit text*. Whole paragraphs are editable, the font size, line spacing, colour and bold/italic are matched, and the original words are **removed from the file**, not covered up. |
+| **Edit text** | Click any text that's already in the PDF and retype it, like Acrobat's *Edit text*. Whole paragraphs are editable. The new text is written in **the PDF's own font** at the same size, line spacing and colour, and the original words are **removed from the file**, not covered up. |
 | **Add** | Add new text (sans, serif or mono, bold or italic, any size or colour). Draw freehand, highlight, draw rectangles, white-out or redact, and insert images. Move, resize, nudge with the arrow keys, duplicate or delete anything you add. |
 | **Sign** | Draw, type or upload a signature. White backgrounds are removed automatically. Signatures are saved for next time. One click puts a signature or initials on **all pages**. You can also insert today's date. |
 | **Organise** | Thumbnail sidebar plus a full-screen **Organise** grid. Drag pages to reorder them (multi-select with Ctrl/Cmd or Shift). Rotate, duplicate, delete, insert blank pages, insert other PDFs or images, and **extract** selected pages to a new PDF. |
@@ -60,7 +60,7 @@ To make Folio PDF the default PDF app, use **Get Info → Open with → Change A
 
 The tests run the editor in Chromium (the engine the app runs on) with Playwright:
 
-- `tests/edit-text.test.js` edits existing text in a PDF with embedded fonts (as Word or Google Docs make) and in one using standard fonts. It saves, reopens the file and checks that the old words are gone, the new words are in the same place and the surrounding text hasn't moved. It also covers unchanged edits, deleting text, undo and rotated pages.
+- `tests/edit-text.test.js` edits existing text in a PDF with embedded fonts (as Word or Google Docs make) and in one using standard fonts. It saves, reopens the file and checks that the old words are gone, the new words are in the same place and in the PDF's own font, and the surrounding text hasn't moved. It also covers unchanged edits, deleting text, undo and rotated pages.
 - `tests/reorder.test.js` drags pages with `locator.dragTo()` in the sidebar and the Organise grid, checks undo and redo, then checks the page order in the saved PDF.
 
 ```bash
@@ -74,7 +74,9 @@ node tests/reorder.test.js
 
 - Text you add is real PDF text, and the original page content keeps its quality. Exported files open in Acrobat, Preview, Chrome and so on.
 - **Editing existing text:** choose **Edit text** (or press `E`). Every paragraph Folio can edit gets a faint outline. Click one, type, then click away or press `Esc`. If you click a paragraph and change nothing, the PDF is left exactly as it was. Delete all of a paragraph's text to remove it. Edited text can then be moved, restyled or edited again like any other text, and undo works as usual.
-  - The new text uses the closest standard font (Helvetica, Times or Courier, with bold and italic), not the PDF's own embedded font, so it can look slightly different from the text around it.
+  - The new text reuses the font already embedded in the PDF, and what you see on screen is the page drawn with that font, exactly as it will be saved. While you're typing, the text box shows a similar system font; the real font appears as soon as you click away.
+  - PDFs usually embed only the characters the document uses. If you type a character the embedded font doesn't have, that character alone is drawn in the closest standard font (Helvetica, Times or Courier). For most fonts the difference is hard to spot.
+  - The font menu shows **PDF font** for edited text. Pick Sans, Serif or Mono (or bold/italic) to switch to a standard font instead, and **PDF font** to switch back.
   - Line breaks stay where you put them; text doesn't re-wrap to fit a column.
   - Text running sideways or at an angle can't be edited. On a page you've rotated, rotate it back to edit, then rotate it again.
   - On scanned pages with an OCR text layer, the hidden OCR text is replaced and the scanned words are covered with a patch matching the background colour.

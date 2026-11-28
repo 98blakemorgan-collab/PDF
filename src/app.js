@@ -1,6 +1,6 @@
 // Folio PDF — renderer. pdf.js renders pages, pdf-lib writes the output file.
 import * as pdfjs from './vendor/pdf.min.mjs';
-import { removeTextInRects, textBlocks } from './textedit.js';
+import { rewritePage, fontsInRects, textBlocks } from './textedit.js';
 
 const V = new URL('./vendor/', import.meta.url).href;
 pdfjs.GlobalWorkerOptions.workerSrc = V + 'pdf.worker.min.mjs';
@@ -86,7 +86,16 @@ const byId = id => S.pages.find(p => p.id === id);
 const tot = p => (((p.base + p.rot) % 360) + 360) % 360;
 const dims = p => (tot(p) % 180 ? [p.h, p.w] : [p.w, p.h]);
 const pageEl = id => $(`.page[data-id="${id}"]`);
-const cutSig = p => (p.cuts && p.cuts.length ? p.cuts.map(c => c.r.map(v => v.toFixed(2)).join(',')).join(';') : '');
+// Edited text keeps the PDF's own font: it is written into the page itself (a.pf names the font
+// resource) and pdf.js draws it, so the screen shows exactly what will be saved.
+const usesPdfFont = (p, a) => a.type === 'text' && !!a.pf && a.pf.src === p.src && a.pf.idx === p.idx && !!a.text.trim();
+const isBaked = (p, a) => usesPdfFont(p, a) && S.editing !== a.id && S.dragId !== a.id;
+const cutsSig = p => (p.cuts && p.cuts.length ? p.cuts.map(c => c.r.map(v => v.toFixed(2)).join(',')).join(';') : '');
+const bakedSig = p => p.annots.filter(a => isBaked(p, a)).map(a => [a.id, a.text, a.x.toFixed(2), a.y.toFixed(2), a.size, a.color, a.lh, a.pf.name, a.font, a.bold, a.italic].join('~')).join('|');
+const cutSig = p => { const c = cutsSig(p), b = bakedSig(p); return c || b ? `${tot(p)}#${c}#${b}` : ''; };
+function textLines(a) { const lh = a.lh || 1.2, bl = baseline(a.font) + (lh - 1.2) / 2; return a.text.split('\n').map((text, i) => ({ text, x: a.x, y: a.y + a.size * (bl + lh * i) })); }
+const bakeItems = list => list.map(a => ({ id: a.id, name: a.pf.name, size: a.size, color: a.color, fallback: stdFont(a), lines: textLines(a) }));
+const bakedWidths = new Map(), ghosts = new Map();
 const thumbSig = p => cutSig(p) + '|' + p.annots.filter(a => a.type === 'text').map(a => [a.text, a.x, a.y, a.size, a.font, a.color, a.bold, a.italic].join('~')).join('|');
 const findAnnot = id => { for (const p of S.pages) { const a = p.annots.find(x => x.id === id); if (a) return [p, a]; } return [null, null]; };
 
@@ -118,7 +127,7 @@ function updateTitle() { const t = S.pages.length ? `${S.dirty ? '• ' : ''}${S
 
 // ---------- undo ----------
 const snapStr = () => JSON.stringify(S.pages);
-function commit(before) { undoStack.push(before); if (undoStack.length > 150) undoStack.shift(); redoStack.length = 0; setDirty(true); updateUndo(); renderThumbs(); }
+function commit(before) { undoStack.push(before); if (undoStack.length > 150) undoStack.shift(); redoStack.length = 0; setDirty(true); updateUndo(); renderThumbs(); syncCanvases(); }
 const snap = () => commit(snapStr());
 function restore(str) { S.pages = JSON.parse(str); S.sel = S.editing = null; const ids = new Set(S.pages.map(p => p.id)); for (const id of [...S.selPages]) if (!ids.has(id)) S.selPages.delete(id); renderAll(); setDirty(true); }
 function undo() { if (!undoStack.length) return; redoStack.push(snapStr()); restore(undoStack.pop()); }
@@ -130,14 +139,17 @@ function updateUndo() { $('#bUndo').disabled = !undoStack.length; $('#bRedo').di
 const libDocs = {};
 const libDoc = si => (libDocs[si] ||= PDFDocument.load(S.sources[si].bytes, { ignoreEncryption: true, updateMetadata: false }));
 const cutDocs = new Map();
-async function cutPageDoc(p, sig) {
+const pageMatrix = async p => (await S.sources[p.src].doc.getPage(p.idx + 1)).getViewport({ scale: 1, rotation: tot(p) }).transform;
+async function cutPageDoc(p, sig, withText) {
   const key = `${p.src}:${p.idx}:${sig}`;
   if (cutDocs.has(key)) { const v = cutDocs.get(key); cutDocs.delete(key); cutDocs.set(key, v); return v; }
-  const cuts = clone(p.cuts);
+  const cuts = clone(p.cuts || []);
+  const texts = withText ? bakeItems(p.annots.filter(a => isBaked(p, a))) : [];
   const make = (async () => {
     const tmp = await PDFDocument.create();
     const [tp] = await tmp.copyPages(await libDoc(p.src), [p.idx]); tmp.addPage(tp);
-    await removeTextInRects(tmp, tp, cuts);
+    const res = await rewritePage(tmp, tp, { cuts, texts, m: texts.length ? await pageMatrix(p) : null });
+    for (const [id, w] of Object.entries(res.widths)) bakedWidths.set(id, w);
     const task = pdfjs.getDocument({ data: await tmp.save(), ...PDF_OPTS });
     return { task, doc: await task.promise };
   })();
@@ -145,11 +157,29 @@ async function cutPageDoc(p, sig) {
   while (cutDocs.size > 30) { const [k, v] = cutDocs.entries().next().value; cutDocs.delete(k); v.then(x => x.task.destroy()).catch(() => {}); }
   return make;
 }
-// the pdf.js page to draw for p: the original, or a copy with the edited text removed
+// the pdf.js page to draw for p: the original, or a copy with the edited text removed (and the new text written in)
 async function renderSource(p) {
   const sig = cutSig(p);
   if (!sig) return S.sources[p.src].doc.getPage(p.idx + 1);
-  return (await cutPageDoc(p, sig)).doc.getPage(1);
+  return (await cutPageDoc(p, sig, true)).doc.getPage(1);
+}
+// the same, but without text added in Folio: used to find the PDF's own paragraphs
+async function blockSource(p) {
+  const sig = cutsSig(p);
+  if (!sig) return S.sources[p.src].doc.getPage(p.idx + 1);
+  return (await cutPageDoc(p, 'cuts#' + sig, false)).doc.getPage(1);
+}
+// redraw pages whose canvas no longer matches their edits
+function syncCanvases() {
+  for (const el of $$('.page')) { const p = byId(el.dataset.id); const c = p && canvasCache.get(p.id); if (c && c.sig !== cutSig(p)) paintPage(el); }
+}
+// while a page is redrawn, hide where PDF-font text used to be
+function addGhost(p, a) {
+  if (!usesPdfFont(p, a)) return;
+  const el = $(`.an.text[data-id="${a.id}"]`);
+  const w = bakedWidths.get(a.id) || (el ? el.offsetWidth / S.zoom : a.size * a.text.length * 0.5);
+  const n = a.text.split('\n').length, lh = a.lh || 1.2;
+  (ghosts.get(p.id) || ghosts.set(p.id, []).get(p.id)).push({ x: a.x - 1, y: a.y, w: w + 2, h: a.size * lh * n, bg: a.bg || '#ffffff' });
 }
 function resetSources() {
   S.sources.forEach(s => s.task.destroy()); S.sources = [];
@@ -316,7 +346,13 @@ async function paintPage(el) {
     canvas.className = 'pc';
     const old = canvasCache.get(p.id); if (old) old.canvas.remove();
     cacheSet(p.id, { key, rot: tot(p), sig, scale, canvas });
-    const cur = pageEl(p.id); if (cur && byId(p.id) && tot(byId(p.id)) === tot(p)) { cur.prepend(canvas); if (cutSig(byId(p.id)) === sig) $$('.cutmask', cur).forEach(m => m.remove()); }
+    const cur = pageEl(p.id); if (cur && byId(p.id) && tot(byId(p.id)) === tot(p)) {
+      cur.prepend(canvas);
+      if (cutSig(byId(p.id)) === sig) {
+        $$('.cutmask, .ghostmask', cur).forEach(m => m.remove()); ghosts.delete(p.id);
+        $$('.an.text.pdffont', cur).forEach(t => { t.classList.add('baked'); const bw = bakedWidths.get(t.dataset.id); if (bw) t.style.width = bw * S.zoom + 'px'; });
+      }
+    }
   } catch (err) { console.error(err); }
   finally { if (painting.get(p.id) === key) painting.delete(p.id); }
 }
@@ -357,7 +393,8 @@ function renderLayer(p, el = pageEl(p.id)) {
       if (sel) { const b = inkBox(a); html += `<div class="selbox" style="${pos(b, z)}"></div>`; fl = floatBar(a, b, z); }
     } else if (a.type === 'text') {
       const ed = S.editing === a.id;
-      html += `<div class="an text${sel ? ' sel' : ''}${ed ? ' editing' : ''}" data-id="${a.id}"${ed ? ' contenteditable="plaintext-only" spellcheck="true"' : ''} style="left:${a.x * z}px;top:${a.y * z}px;font-size:${a.size * z}px;color:${esc(a.color)};font-family:${FONTS[a.font][1]};line-height:${a.lh || 1.2}${a.bold ? ';font-weight:700' : ''}${a.italic ? ';font-style:italic' : ''}">${esc(a.text)}</div>`;
+      const pf = isBaked(p, a), fresh = pf && canvasCache.get(p.id)?.sig === cutSig(p), bw = pf && bakedWidths.get(a.id);
+      html += `<div class="an text${sel ? ' sel' : ''}${ed ? ' editing' : ''}${pf ? ' pdffont' : ''}${fresh ? ' baked' : ''}" data-id="${a.id}"${ed ? ' contenteditable="plaintext-only" spellcheck="true"' : ''} style="${fresh && bw ? `width:${bw * z}px;` : ''}left:${a.x * z}px;top:${a.y * z}px;font-size:${a.size * z}px;color:${esc(a.color)};font-family:${FONTS[a.font][1]};line-height:${a.lh || 1.2}${a.bold ? ';font-weight:700' : ''}${a.italic ? ';font-style:italic' : ''}">${esc(a.text)}</div>`;
       if (sel && !ed) fl = floatBar(a, { x: a.x, y: a.y }, z);
     } else {
       const inner = a.type === 'img' ? `<img src="${esc(S.images[a.img]?.url || '')}" alt="">` : '';
@@ -370,6 +407,7 @@ function renderLayer(p, el = pageEl(p.id)) {
   let masks = '';
   const shown = canvasCache.get(p.id);
   if (p.cuts && p.cuts.length && (!shown || shown.sig !== cutSig(p))) for (const c of p.cuts) if (c.d && c.rot === tot(p)) masks += `<div class="cutmask" style="${pos(c.d, z)};background:${esc(c.bg || '#fff')}"></div>`;
+  for (const g of ghosts.get(p.id) || []) masks += `<div class="ghostmask cutmask" style="${pos(g, z)};background:${esc(g.bg)}"></div>`;
   L.innerHTML = `${masks}<div class="tblocks"></div><svg class="inks" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">${svg}</svg>${html}${fl}`;
   if (S.tool === 'edit') fillBlocks(p, el);
   if (S.editing) {
@@ -391,7 +429,7 @@ function queueThumb(id) {
       const canvas = await renderCanvas(p, scale);
       const x = canvas.getContext('2d');
       if (p.src < 0) for (const a of p.annots) if (a.type === 'img' && S.images[a.img]) { const im = await loadImg(S.images[a.img].url); x.drawImage(im, a.x * scale, a.y * scale, a.w * scale, a.h * scale); }
-      for (const a of p.annots) if (a.type === 'text') { // so edited text still shows in the thumbnail
+      for (const a of p.annots) if (a.type === 'text' && !isBaked(p, a)) { // so added text shows in the thumbnail
         const lh = a.lh || 1.2; x.fillStyle = a.color; x.textBaseline = 'alphabetic';
         x.font = `${a.italic ? 'italic ' : ''}${a.bold ? '700 ' : ''}${a.size * scale}px ${FONTS[a.font][1]}`;
         a.text.split('\n').forEach((ln, i) => x.fillText(ln, a.x * scale, (a.y + a.size * (baseline(a.font) + (lh - 1.2) / 2 + lh * i)) * scale));
@@ -468,7 +506,8 @@ function updateToolUI() {
   $('#font').style.display = $('#bBold').style.display = $('#bItalic').style.display = showFont ? '' : 'none';
   const fa = a && a.type === 'text' ? a : S;
   $('#bBold').classList.toggle('on', !!fa.bold); $('#bItalic').classList.toggle('on', !!fa.italic);
-  if (a && a.type === 'text') { setSizeValue(a.size); $('#font').value = a.font; }
+  const pdfOpt = $('#font option[value="pdf"]'); pdfOpt.hidden = !(a && a.type === 'text' && (a.pf || a.pfOff));
+  if (a && a.type === 'text') { setSizeValue(a.size); $('#font').value = a.pf ? 'pdf' : a.font; }
   else if (a && a.type === 'ink') $('#size').value = String(nearest(a.width * 6));
   else $('#size').value = String(S.size);
 }
@@ -489,7 +528,7 @@ function select(id) {
 function changeSelected(fn) {
   const [p, a] = S.sel ? findAnnot(S.sel) : [];
   if (!a) return false;
-  const before = snapStr(); syncEditing(); fn(a); commit(before); renderLayer(p); return true;
+  const before = snapStr(); syncEditing(); if (isBaked(p, a)) addGhost(p, a); fn(a); renderLayer(p); commit(before); return true;
 }
 $('#color').addEventListener('input', e => {
   const v = e.target.value; const k = colorKey(); if (!k) return;
@@ -497,16 +536,25 @@ $('#color').addEventListener('input', e => {
   const [p, a] = findAnnot(S.sel); if (!a) return;
   a.color = v; renderLayer(p);
 });
-$('#color').addEventListener('change', e => { if (S.sel) { const [, a] = findAnnot(S.sel); if (a) { S.colors[a.type] = e.target.value; setDirty(true); undoStack.push(snapStr()); } } });
+$('#color').addEventListener('change', e => { if (S.sel) { const [p, a] = findAnnot(S.sel); if (a) { S.colors[a.type] = e.target.value; setDirty(true); undoStack.push(snapStr()); renderLayer(p); syncCanvases(); } } });
 $('#size').addEventListener('change', e => {
   const v = +e.target.value; S.size = v;
   changeSelected(a => { if (a.type === 'text') a.size = v; else if (a.type === 'ink') a.width = Math.max(0.5, v / 6); else if (a.type === 'box') a.bw = Math.max(0.5, v / 7); });
 });
-$('#font').addEventListener('change', e => { S.font = e.target.value; changeSelected(a => { if (a.type === 'text') a.font = S.font; }); });
+$('#font').addEventListener('change', e => {
+  const v = e.target.value;
+  if (v !== 'pdf') S.font = v;
+  changeSelected(a => {
+    if (a.type !== 'text') return;
+    if (v === 'pdf') { if (a.pfOff) { const { font, bold, italic, ...pf } = a.pfOff; Object.assign(a, { pf, font, bold, italic }); delete a.pfOff; } }
+    else { if (a.pf) { a.pfOff = { ...a.pf, font: a.font, bold: a.bold, italic: a.italic }; delete a.pf; } a.font = v; }
+  });
+  updateToolUI();
+});
 for (const k of ['bold', 'italic']) {
   $(k === 'bold' ? '#bBold' : '#bItalic').addEventListener('click', () => {
     const [, a] = S.sel ? findAnnot(S.sel) : [];
-    if (a && a.type === 'text') changeSelected(x => { x[k] = !x[k]; }); else S[k] = !S[k];
+    if (a && a.type === 'text') changeSelected(x => { if (x.pf) { x.pfOff = { ...x.pf, font: x.font, bold: x.bold, italic: x.italic }; delete x.pf; } x[k] = !x[k]; }); else S[k] = !S[k];
     updateToolUI();
   });
 }
@@ -517,8 +565,9 @@ function deleteSelected() {
 }
 
 function startEdit(id) {
-  const [p] = findAnnot(id); if (!p) return;
-  S.editBefore = snapStr(); S.editNew = false; S.editing = id; S.sel = id; renderLayer(p); updateToolUI();
+  const [p, a] = findAnnot(id); if (!p) return;
+  if (isBaked(p, a)) addGhost(p, a);
+  S.editBefore = snapStr(); S.editNew = false; S.editing = id; S.sel = id; renderLayer(p); updateToolUI(); syncCanvases();
 }
 function finishEdit() {
   const id = S.editing; if (!id) return;
@@ -532,11 +581,11 @@ function finishEdit() {
       renderLayer(p); repaint(p); updateToolUI(); return;
     }
     if (!a.text.trim()) { p.annots = p.annots.filter(x => x !== a); if (S.sel === id) S.sel = null; }
-    commit(S.editBefore); renderLayer(p); updateToolUI(); return;
+    renderLayer(p); commit(S.editBefore); updateToolUI(); return;
   }
   if (!a.text.trim()) { p.annots = p.annots.filter(x => x !== a); if (S.sel === id) S.sel = null; if (!S.editNew) commit(S.editBefore); }
   else if (S.editNew || S.editBefore !== snapStr()) commit(S.editBefore);
-  renderLayer(p); updateToolUI();
+  renderLayer(p); updateToolUI(); syncCanvases();
 }
 $('#pages').addEventListener('focusout', e => { const t = e.target.closest?.('.an.text.editing'); if (t && t.dataset.id === S.editing) setTimeout(() => { if (S.editing === t.dataset.id && !t.contains(document.activeElement)) finishEdit(); }, 0); });
 $('#pages').addEventListener('dblclick', e => { const t = e.target.closest('.an.text'); if (t && S.tool === 'select') startEdit(t.dataset.id); });
@@ -604,14 +653,16 @@ $('#pages').addEventListener('pointerdown', e => {
     const before = snapStr(); const orig = clone(a); let moved = false;
     drag(pel, e, ev => {
       const [nx, ny] = pt(ev); const dx = nx - x, dy = ny - y;
-      if (!moved && Math.hypot(dx, dy) * z < 3) return; moved = true;
+      if (!moved && Math.hypot(dx, dy) * z < 3) return;
+      if (!moved && isBaked(p, a)) { addGhost(p, a); S.dragId = a.id; }
+      moved = true;
       if (resize) {
         if (a.type === 'img') { const s = Math.max(10 / orig.w, (orig.w + dx) / orig.w); a.w = orig.w * s; a.h = orig.h * s; }
         else { a.w = Math.max(4, orig.w + dx); a.h = Math.max(4, orig.h + dy); }
       } else if (a.type === 'ink') a.pts = orig.pts.map(([px, py]) => [px + dx, py + dy]);
       else { a.x = orig.x + dx; a.y = orig.y + dy; }
       renderLayer(p, pel);
-    }, () => { if (moved) commit(before); });
+    }, () => { if (S.dragId) { S.dragId = null; renderLayer(p, pel); } if (moved) commit(before); });
     return;
   }
 
@@ -664,10 +715,10 @@ $('#pages').addEventListener('pointerdown', e => {
 const blockCache = new Map();
 function getBlocks(p) {
   if (p.src < 0) return Promise.resolve({ blocks: [] });
-  const key = `${p.id}:${tot(p)}:${cutSig(p)}`;
+  const key = `${p.id}:${tot(p)}:${cutsSig(p)}`;
   if (!blockCache.has(key)) {
     blockCache.set(key, (async () => {
-      const pg = await renderSource(p); const vp = pg.getViewport({ scale: 1, rotation: tot(p) });
+      const pg = await blockSource(p); const vp = pg.getViewport({ scale: 1, rotation: tot(p) });
       return { vp, blocks: await textBlocks(pg, vp, pdfjs.Util) };
     })().catch(err => { console.error(err); return { blocks: [] }; }));
     if (blockCache.size > 60) blockCache.delete(blockCache.keys().next().value);
@@ -675,9 +726,9 @@ function getBlocks(p) {
   return blockCache.get(key);
 }
 function fillBlocks(p, el) {
-  const key = `${tot(p)}:${cutSig(p)}`;
+  const key = `${tot(p)}:${cutsSig(p)}`;
   getBlocks(p).then(({ blocks }) => {
-    const box = el && el.isConnected && $('.tblocks', el); if (!box || byId(p.id) !== p || `${tot(p)}:${cutSig(p)}` !== key) return;
+    const box = el && el.isConnected && $('.tblocks', el); if (!box || byId(p.id) !== p || `${tot(p)}:${cutsSig(p)}` !== key) return;
     const z = S.zoom;
     box.innerHTML = blocks.map((b, i) => `<div class="tblock" data-tb="${i}" title="Click to edit" style="${pos({ x: b.x - 2, y: b.y - 1, w: b.w + 4, h: b.h + 2 }, z)}"></div>`).join('');
   });
@@ -721,8 +772,18 @@ async function editBlock(p, i, cx, cy) {
     const id = uid(); cutIds.push(id);
     p.cuts.push({ id, r: [Math.min(ax, bx), Math.min(ay, by), Math.max(ax, bx), Math.max(ay, by)], bg, rot: tot(p), d: { x: box[0], y: box[1], w: box[2] - box[0], h: box[3] - box[1] } });
   }
+  let pf = null;
+  try {
+    const ld = await libDoc(p.src);
+    const names = (await fontsInRects(ld, ld.getPage(p.idx), p.cuts.filter(c => cutIds.includes(c.id)).map(c => c.r))).filter(Boolean);
+    const count = {}; names.forEach(n => { count[n] = (count[n] || 0) + 1; });
+    const best = Object.keys(count).sort((x, y) => count[y] - count[x])[0];
+    if (best) pf = { src: p.src, idx: p.idx, name: best };
+  } catch (err) { console.error(err); }
+  if (S.editing) { p.cuts = p.cuts.filter(c => !cutIds.includes(c.id)); return; }
   const size = Math.round(b.size * 10) / 10;
-  const a = { id: uid(), type: 'text', text: b.text, orig: b.text, cutIds, x: b.x, y: 0, size, color, font: b.font, bold: b.bold, italic: b.italic, lh: Math.round(b.lh * 1000) / 1000 };
+  const a = { id: uid(), type: 'text', text: b.text, orig: b.text, cutIds, x: b.x, y: 0, size, color, bg, font: b.font, bold: b.bold, italic: b.italic, lh: Math.round(b.lh * 1000) / 1000 };
+  if (pf) a.pf = pf;
   a.y = b.first - size * (baseline(a.font) + (a.lh - 1.2) / 2);
   p.annots.push(a);
   S.editBefore = before; S.editNew = true; S.editing = a.id; S.sel = a.id;
@@ -854,6 +915,7 @@ function safeText(font, s) {
 
 async function drawAnnots(out, page, p, ox, oy, H, cache) {
   for (const a of p.annots) {
+    if (usesPdfFont(p, a)) continue; // already written into the page with its own font
     if (a.type === 'text') {
       const fname = stdFont(a);
       const font = cache.fonts[fname] ||= await out.embedFont(StandardFonts[fname]);
@@ -876,6 +938,11 @@ async function drawAnnots(out, page, p, ox, oy, H, cache) {
   }
 }
 
+const needsRewrite = p => (p.cuts && p.cuts.length) || p.annots.some(a => usesPdfFont(p, a));
+async function rewriteForExport(doc, page, p) {
+  const texts = bakeItems(p.annots.filter(a => usesPdfFont(p, a)));
+  await rewritePage(doc, page, { cuts: p.cuts || [], texts, m: texts.length ? await pageMatrix(p) : null });
+}
 async function buildPdf(list) {
   const out = await PDFDocument.create();
   const cache = { fonts: {}, imgs: {} };
@@ -897,11 +964,11 @@ async function buildPdf(list) {
       await drawAnnots(out, page, p, 0, 0, h, cache);
     } else if (mode === 'copy') {
       const page = out.addPage(copied.get(i)); page.setRotation(degrees(tot(p)));
-      if (p.cuts && p.cuts.length) await removeTextInRects(out, page, p.cuts);
+      if (needsRewrite(p)) await rewriteForExport(out, page, p);
       if (p.annots.length) { const cb = page.getCropBox(); await drawAnnots(out, page, p, cb.x, cb.y, cb.height, cache); }
     } else {
       let sp = (await lib(p.src)).getPage(p.idx);
-      if (p.cuts && p.cuts.length) { const tmp = await PDFDocument.create(); [sp] = await tmp.copyPages(await lib(p.src), [p.idx]); tmp.addPage(sp); await removeTextInRects(tmp, sp, p.cuts); }
+      if (needsRewrite(p)) { const tmp = await PDFDocument.create(); [sp] = await tmp.copyPages(await lib(p.src), [p.idx]); tmp.addPage(sp); await rewriteForExport(tmp, sp, p); }
       const cb = sp.getCropBox();
       const emb = await out.embedPage(sp, { left: cb.x, bottom: cb.y, right: cb.x + cb.width, top: cb.y + cb.height });
       const W = cb.width, H = cb.height, r = tot(p);
@@ -1176,5 +1243,6 @@ document.addEventListener('keydown', e => {
 
 renderAll();
 setTool('select');
+const pageFonts = async i => { const pg = await renderSource(S.pages[i]); await pg.getOperatorList(); const tc = await pg.getTextContent(); return tc.items.filter(t => t.str.trim()).map(t => [t.str, pg.commonObjs.has(t.fontName) ? String(pg.commonObjs.get(t.fontName).name || '') : t.fontName]); };
 const pageText = async i => (await (await renderSource(S.pages[i])).getTextContent()).items.map(t => t.str).join(' ');
-window.__folio = { S, buildPdf, openFiles, getBlocks, pageText }; // handy for debugging and tests
+window.__folio = { S, buildPdf, openFiles, getBlocks, pageText, pageFonts }; // handy for debugging and tests

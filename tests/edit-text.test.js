@@ -84,12 +84,31 @@ async function stdPdf() {
   await clickBlock('quick brown');
   check('editor opens with the original text', (await page.locator('.an.text.editing').innerText()).startsWith('The quick brown fox'));
   await replaceWith('The slow red fox walks past the sleepy cat.\nRevenue grew by 15 percent.');
+  await page.waitForSelector('.an.text.baked');
+  check('edited text is drawn by the page itself (PDF font on screen)', await page.locator('.an.text.baked').count() === 1);
+  check('font menu shows "PDF font"', await page.$eval('#font', el => el.value) === 'pdf');
   let after = await saveAndReopen('1.pdf');
+  const fonts1 = await page.evaluate(() => window.__folio.pageFonts(0));
+  const fontOf = (fonts, str) => fonts.filter(([t]) => t.includes(str)).map(([, f]) => f).join(',');
+  check('saved text uses the PDF\'s own font', /LiberationSans(?!-Bold)/.test(fontOf(fonts1, 'slow red fox')), JSON.stringify(fonts1));
+  check('a character missing from the embedded font falls back to a standard font', /Helvetica/.test(fontOf(fonts1, '5')), JSON.stringify(fonts1));
   check('old words removed from the saved file', !texts(after).includes('quick brown') && !texts(after).includes('12 percent'), texts(after));
   check('new words in the saved file', texts(after).includes('slow red fox') && texts(after).includes('15 percent'), texts(after));
   check('other text untouched', ['Quarterly Report', 'Invoice total: $1,250.00', 'Contact: Jane Smith'].every(t => texts(after).includes(t)), texts(after));
   const para = after.find(b => b.text.includes('slow red fox'));
   check('new text sits where the old text was', Math.abs(para.x - before[1].x) < 1 && Math.abs(para.y - before[1].y) < 1.5, JSON.stringify([para, before[1]]));
+
+  // 1b. Switching to another font, and back to the PDF font
+  await editTool(); await clickBlock('Contact'); await replaceWith('Contact: Sam Lee, Sales Manager');
+  await page.keyboard.press('v'); await page.locator('.an.text', { hasText: 'Sam Lee' }).click();
+  await page.selectOption('#font', 'Times');
+  const st1 = await page.evaluate(() => window.__folio.S.pages[0].annots.find(a => a.text.includes('Sam Lee')));
+  check('choosing Serif switches away from the PDF font', !st1.pf && st1.font === 'Times' && await page.locator('.an.text.baked', { hasText: 'Sam Lee' }).count() === 0, JSON.stringify(st1));
+  await page.selectOption('#font', 'pdf');
+  await page.waitForSelector('.an.text.baked');
+  const fonts = await page.evaluate(() => window.__folio.pageFonts(0));
+  check('choosing "PDF font" switches back', /LiberationSans/.test(fontOf(fonts, 'Sam')) && !/Times/.test(fontOf(fonts, 'L')), JSON.stringify(fonts));
+  await open(files.chrome);
 
   // 2. Clicking without changing anything leaves the file alone
   await editTool(); await clickBlock('Invoice total'); await page.keyboard.press('Escape');

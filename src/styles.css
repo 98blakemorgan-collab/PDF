@@ -127,6 +127,7 @@ body.tool-edit .tblock { position: absolute; pointer-events: auto; cursor: text;
 body.tool-edit .tblock:hover { outline: 1.5px solid rgba(47,84,235,.7); background: rgba(47,84,235,.06); }
 body:not(.tool-edit) .tblock { display: none; }
 .cutmask { position: absolute; pointer-events: none; }
+.an.text.baked { color: transparent !important; caret-color: transparent; } /* drawn into the page itself, in the PDF's font */
 .tb.fs { width: 30px; font-family: Georgia, serif; font-size: 15px; }
 .tb.fs.on { background: var(--acc); color: #fff; }
 .sel:not(.editing) { outline: 1.5px solid var(--acc); outline-offset: 2px; }
